@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import random
 from datetime import UTC, datetime
 
@@ -32,6 +33,31 @@ def test_generate_batch_is_deterministic() -> None:
 
     assert signature(first) == signature(second)
     assert signature(first) != signature(third)
+
+
+def test_start_index_offsets_event_and_order_ids() -> None:
+    first = generate_batch(
+        20, seed=42, duplicate_rate=0.0, invalid_rate=0.0, malformed_rate=0.0
+    )
+    second = generate_batch(
+        20,
+        seed=43,
+        start_index=21,
+        duplicate_rate=0.0,
+        invalid_rate=0.0,
+        malformed_rate=0.0,
+    )
+
+    first_ids = {message.event_id for message in first}
+    second_ids = {message.event_id for message in second}
+    assert first_ids == {f"evt-{index:08d}" for index in range(1, 21)}
+    assert second_ids == {f"evt-{index:08d}" for index in range(21, 41)}
+    assert first_ids.isdisjoint(second_ids)
+
+    first_orders = {json.loads(message.value)["order_id"] for message in first}
+    second_orders = {json.loads(message.value)["order_id"] for message in second}
+    assert first_orders.isdisjoint(second_orders)
+    assert "ORD-0000021" in second_orders
 
 
 def test_valid_messages_pass_validation_and_duplicates_match_originals() -> None:
@@ -132,6 +158,8 @@ def test_generate_valid_event_shape() -> None:
 def test_generator_validates_arguments() -> None:
     with pytest.raises(ValueError, match="n_events"):
         generate_batch(0)
+    with pytest.raises(ValueError, match="start_index"):
+        generate_batch(10, start_index=0)
     with pytest.raises(ValueError, match="duplicate_rate"):
         generate_batch(10, duplicate_rate=-0.1)
     with pytest.raises(ValueError, match="invalid_rate"):

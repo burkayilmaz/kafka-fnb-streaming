@@ -50,7 +50,7 @@ Detailed design, validation rules, schemas and failure matrix:
 | Sink | PostgreSQL 16 + `psycopg` 3 |
 | Reliability | DLQ topic with error headers, manual offset commits, idempotent upserts, audit tables |
 | Packaging | Non-root `python:3.12-slim` image, `fnb-stream` CLI, Docker Compose stack |
-| Testing | 28 unit tests + Kafka/Postgres integration test (DLQ + full redelivery), Ruff, GitHub Actions |
+| Testing | 29 unit tests + Kafka/Postgres integration test (DLQ + full redelivery), Ruff, GitHub Actions |
 
 ## Event contract
 
@@ -136,13 +136,15 @@ docker compose run --rm --no-deps consumer summary
 Produce more events:
 
 ```bash
-make produce                        # re-sends the same seed-42 batch -> 0 new orders, all duplicates!
-make produce SEED=43 EVENTS=500     # fresh batch with new order/event ids
+make produce                                      # re-sends seed-42 batch 1..200 -> 0 new orders, all duplicates!
+make produce SEED=43 EVENTS=200 START_INDEX=201   # fresh batch with new event/order IDs
 docker compose run --rm --no-deps consumer summary
 ```
 
-> Re-sending seed 42 is a deliberate idempotency demo: the sink keeps 179 orders while the
-> duplicate counters in `ops.event_log` grow.
+> Re-sending seed 42 with `START_INDEX=1` is a deliberate idempotency demo: the sink keeps
+> 179 orders while the duplicate counters in `ops.event_log` grow. Use a `START_INDEX`
+> above the highest index already produced so the new batch gets fresh `evt-*` / `ORD-*`
+> IDs.
 
 ## Local development (without app containers)
 
@@ -193,16 +195,16 @@ PostgreSQL objects:
 ## Testing
 
 ```bash
-make test                 # 28 fast unit tests (no Kafka/Postgres needed)
+make test                 # 29 fast unit tests (no Kafka/Postgres needed)
 make test-integration     # starts kafka+postgres, runs the full integration test
 make lint                 # Ruff
 ```
 
 - **Unit tests:** 12 validator tests (envelope/item errors, rounding, timezones, malformed
-  JSON), 6 generator tests (determinism, injected mutations, duplicates), 2 producer tests
-  (dry-run summary, delivery failure), 8 consumer tests (insert/duplicate, DLQ headers +
-  audit, DLQ failure, committed offsets, no commit on processing failure, idle timeout,
-  empty message).
+  JSON), 7 generator tests (determinism, ID offsets via `start_index`, injected mutations,
+  duplicates), 2 producer tests (dry-run summary, delivery failure), 8 consumer tests
+  (insert/duplicate, DLQ headers + audit, DLQ failure, committed offsets, no commit on
+  processing failure, idle timeout, empty message).
 - **Integration test (`tests/test_integration.py`):** starts from a clean sink, produces a
   mixed batch to a real Kafka topic, consumes it with `max_messages`, verifies PostgreSQL
   rows/revenue reconciliation, validates DLQ headers, then replays **all** messages with a

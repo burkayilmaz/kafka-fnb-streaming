@@ -116,6 +116,7 @@ def produce_demo_batch(
     *,
     n_events: int = 200,
     seed: int = 42,
+    start_index: int = 1,
     start_time: datetime | None = None,
     duplicate_rate: float = 0.06,
     invalid_rate: float = 0.08,
@@ -127,6 +128,7 @@ def produce_demo_batch(
     messages = generate_batch(
         n_events,
         seed=seed,
+        start_index=start_index,
         start_time=start_time,
         duplicate_rate=duplicate_rate,
         invalid_rate=invalid_rate,

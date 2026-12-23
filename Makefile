@@ -4,6 +4,7 @@ PYTHON ?= python3.12
 STREAM ?= .venv/bin/fnb-stream
 EVENTS ?= 200
 SEED ?= 42
+START_INDEX ?= 1
 
 help:
 	@echo "Targets:"
@@ -12,7 +13,7 @@ help:
 	@echo "  test-integration  Start kafka+postgres, run integration tests"
 	@echo "  lint              Run Ruff"
 	@echo "  up                Start Kafka, Postgres, init and consumer (docker compose)"
-	@echo "  produce           Produce a demo batch of POS events"
+	@echo "  produce           Produce a demo batch (EVENTS=200 SEED=42 START_INDEX=1)"
 	@echo "  summary           Print sink summary from Postgres"
 	@echo "  logs              Follow consumer logs"
 	@echo "  down              Stop Compose stack"
@@ -43,7 +44,7 @@ down:
 	docker compose down
 
 produce:
-	docker compose run --rm producer produce --events $(EVENTS) --seed $(SEED)
+	docker compose run --rm producer produce --events $(EVENTS) --seed $(SEED) --start-index $(START_INDEX)
 
 summary:
 	docker compose run --rm --no-deps consumer summary

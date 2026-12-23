@@ -57,6 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
     produce_parser.add_argument("--events", type=int, default=200, help="Primary event count")
     produce_parser.add_argument("--seed", type=int, default=42)
     produce_parser.add_argument(
+        "--start-index",
+        type=int,
+        default=1,
+        help="First event/order index; use an offset above previous batches to create new IDs",
+    )
+    produce_parser.add_argument(
         "--start-time",
         default=None,
         help="ISO timestamp base for generated events (default 2026-09-01T00:00:00Z)",
@@ -137,6 +143,7 @@ def _cmd_produce(args: argparse.Namespace) -> int:
         config,
         n_events=args.events,
         seed=args.seed,
+        start_index=args.start_index,
         start_time=_parse_start_time(args.start_time),
         duplicate_rate=args.duplicate_rate,
         invalid_rate=args.invalid_rate,

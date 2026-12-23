@@ -177,6 +177,7 @@ def generate_batch(
     n_events: int = 200,
     *,
     seed: int = 42,
+    start_index: int = 1,
     start_time: datetime | None = None,
     duplicate_rate: float = 0.06,
     invalid_rate: float = 0.08,
@@ -185,9 +186,13 @@ def generate_batch(
     """Generate a deterministic mixed batch of valid, invalid, malformed and duplicate messages.
 
     ``n_events`` is the number of primary messages before duplicate re-deliveries are appended.
+    ``start_index`` offsets generated event/order IDs so a new batch does not collide with
+    earlier batches (``evt-{index}`` / ``ORD-{index}``).
     """
     if n_events < 1:
         raise ValueError("n_events must be >= 1")
+    if start_index < 1:
+        raise ValueError("start_index must be >= 1")
     for name, rate in (
         ("duplicate_rate", duplicate_rate),
         ("invalid_rate", invalid_rate),
@@ -204,7 +209,8 @@ def generate_batch(
     valid_messages: list[OutboundMessage] = []
     invalid_counter = 0
 
-    for index in range(1, n_events + 1):
+    for offset in range(n_events):
+        index = start_index + offset
         payload = generate_valid_event(index, rng, base_time)
         roll = rng.random()
         if roll < invalid_rate:
