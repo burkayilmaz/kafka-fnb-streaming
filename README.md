@@ -1,59 +1,266 @@
 # kafka-fnb-streaming
 
-Event-driven F&B POS streaming pipeline built with Apache Kafka, Python and PostgreSQL:
-a deterministic POS event producer, a validating consumer with dead-letter queue (DLQ),
-and an idempotent PostgreSQL sink.
+[![CI](https://github.com/burkayilmaz/kafka-fnb-streaming/actions/workflows/ci.yml/badge.svg)](https://github.com/burkayilmaz/kafka-fnb-streaming/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![Kafka](https://img.shields.io/badge/Apache%20Kafka-3.9-231F20?logo=apachekafka&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-green)
 
-> 🚧 Project is under active development. Components are being added incrementally.
+Event-driven F&B POS streaming pipeline built with **Apache Kafka**, **Python** and
+**PostgreSQL**: a deterministic POS event producer, a validating consumer with a
+**dead-letter queue (DLQ)**, and an **idempotent PostgreSQL sink**.
 
-## Problem
+## Why this project
 
-A multi-venue F&B group emits a continuous stream of point-of-sale order events. The
-analytics and finance teams need every completed order in a reliable database without
-double-counting retries or losing malformed messages.
+A multi-venue F&B group emits a continuous stream of point-of-sale order events. Finance
+and analytics need every completed order in a reliable database — without double-counting
+redeliveries and without losing malformed messages.
 
-This project demonstrates a production-style streaming backbone:
+This repo demonstrates a production-style streaming backbone that answers those needs:
 
 - **Producer** emits synthetic POS `order.completed` events, including realistic
   duplicates, malformed JSON and invalid payloads.
-- **Consumer** validates every message, sends bad messages to a DLQ with error headers,
-  and writes valid orders/items to PostgreSQL inside a transaction.
-- **Idempotent sink** uses primary keys / `ON CONFLICT` and manual offset commits after
-  success → at-least-once delivery with exactly-once *effect*.
+- **Consumer** validates every message, routes bad messages to a Kafka DLQ with diagnostic
+  headers + a PostgreSQL audit table, and writes valid orders/items transactionally.
+- **Idempotent sink** relies on primary/business keys, `ON CONFLICT DO NOTHING` and manual
+  offset commits *after* success → at-least-once delivery with exactly-once **effect**.
 
-## Planned stack
+## Architecture
 
-| Layer | Tool |
+```mermaid
+flowchart LR
+    P["Deterministic POS generator<br/>+ Kafka producer"] -->|"order.completed<br/>3 partitions"| T[("Kafka topic<br/>pos.order-events")]
+    T --> C["Consumer group<br/>fnb-pos-streaming"]
+    C -->|"invalid / malformed"| DLQ[("Kafka DLQ topic<br/>pos.order-events.dlq<br/>+ error headers")]
+    C -->|"valid event"| DB[("PostgreSQL<br/>core.orders + core.order_items<br/>ops.event_log + ops.dead_letters")]
+    DLQ -. "audit row" .-> DB
+    C -. "manual offset commit<br/>after success" .-> T
+```
+
+Detailed design, validation rules, schemas and failure matrix:
+[`docs/architecture.md`](docs/architecture.md).
+
+## Stack
+
+| Layer | Tool / approach |
 |---|---|
-| Broker | Apache Kafka (KRaft mode, Docker, 3 partitions for POS events) |
-| Producer / Consumer | Python 3.12 + `confluent-kafka` |
+| Broker | Apache Kafka 3.9 in KRaft mode (no ZooKeeper), Docker Compose |
+| Producer / Consumer | Python 3.12 + `confluent-kafka` (librdkafka) |
 | Sink | PostgreSQL 16 + `psycopg` 3 |
-| Reliability | DLQ topic (`pos.order-events.dlq`), manual offset commit, idempotent upserts |
-| Testing | pytest (unit + Kafka/Postgres integration), Ruff, GitHub Actions |
+| Reliability | DLQ topic with error headers, manual offset commits, idempotent upserts, audit tables |
+| Packaging | Non-root `python:3.12-slim` image, `fnb-stream` CLI, Docker Compose stack |
+| Testing | 28 unit tests + Kafka/Postgres integration test (DLQ + full redelivery), Ruff, GitHub Actions |
 
-## Planned architecture
+## Event contract
 
+Each message on `pos.order-events` is a JSON `order.completed` event:
+
+```json
+{
+  "event_id": "evt-00000042",
+  "event_type": "order.completed",
+  "event_time": "2026-09-12T20:14:05Z",
+  "venue_id": "V02",
+  "order_id": "ORD-0000042",
+  "customer_id": "CUST-0731",
+  "channel": "Dine-in",
+  "table_size": 3,
+  "payment_method": "Card",
+  "items": [
+    {"item_id": "M25", "quantity": 2, "unit_price": 16.0, "discount_pct": 0.0},
+    {"item_id": "M01", "quantity": 1, "unit_price": 14.0, "discount_pct": 0.2}
+  ]
+}
 ```
-POS event generator ──▶ Kafka topic: pos.order-events (3 partitions)
-                                  │
-                                  ▼
-                      Consumer group: fnb-pos-streaming
-                        ├─ invalid / malformed ──▶ pos.order-events.dlq (+ error headers)
-                        └─ valid ──▶ Postgres transaction:
-                                       core.orders + core.order_items + ops.event_log
-                                     then commit Kafka offset
+
+- Kafka message key is the `order_id` bytes (per-order ordering).
+- Money is validated and recomputed with `Decimal` (half-up to cents) — producer totals are
+  never trusted.
+- Known venues: `V01` Harbour Bar, `V02` Anatolia Kitchen, `V03` Rooftop 33 (same F&B domain
+  as my `pyspark-fnb-analytics` lakehouse project).
+
+### Validation & DLQ
+
+The pure validator collects **all** errors for a message (not fail-fast) and uses stable
+error codes: `invalid_json`, `invalid_payload`, `missing_event_id`, `invalid_event_type`,
+`invalid_event_time`, `unknown_venue`, `missing_order_id`, `invalid_customer_id`,
+`invalid_channel`, `invalid_payment_method`, `invalid_table_size`, `invalid_items`,
+`empty_items`, `too_many_items`, `items[i].invalid_item_id`, `items[i].invalid_quantity`,
+`items[i].invalid_unit_price`, `items[i].invalid_discount_pct`, `items[i].invalid_item`.
+
+Invalid messages are **not dropped**:
+
+1. Published to `pos.order-events.dlq` with the original key/value and headers:
+   `x-error-reason`, `x-source-topic`, `x-source-partition`, `x-source-offset`.
+2. Recorded in `ops.dead_letters` (unique per source `topic + partition + offset`, so
+   redelivery of the same bad message does not duplicate audit rows).
+
+## Quick start (Docker Compose)
+
+Requirements: Docker Desktop / Docker Engine with Compose v2.
+
+```bash
+docker compose up -d --build
 ```
 
-## Roadmap
+This starts Kafka (KRaft), PostgreSQL, a one-shot `app-init` (schema + topics), the
+`consumer`, and a one-shot `producer` that emits a demo batch of 200 POS events
+(`179 valid`, `11 duplicates`, `17 invalid payloads`, `4 malformed JSON`).
 
-- [ ] Project scaffold, tooling and docs
-- [ ] Event validation + domain models with money-safe calculations
-- [ ] Deterministic POS event generator + producer with issue injection
-- [ ] PostgreSQL sink with idempotent upserts and schema/views
-- [ ] Consumer with DLQ routing, manual commits and graceful shutdown
-- [ ] CLI + Dockerfile + Docker Compose (Kafka KRaft, Postgres, consumer, producer)
-- [ ] Unit tests + Kafka/Postgres integration tests
-- [ ] GitHub Actions CI + architecture docs
+Inspect the result:
+
+```bash
+docker compose logs -f consumer
+docker compose run --rm --no-deps consumer summary
+```
+
+`summary` prints sink counts, revenue and the `core.venue_revenue_summary` view:
+
+| Metric | Demo batch (seed 42, 200 events) |
+|---|---:|
+| Delivered messages | 211 (includes 11 duplicate deliveries) |
+| Orders inserted | 179 |
+| Order items inserted | 436 |
+| Duplicate events detected | 11 |
+| Dead-lettered messages | 21 (17 invalid + 4 malformed) |
+| Net revenue | 6,056.38 |
+| Discount amount | 185.12 |
+
+| Venue | Orders | Net revenue | Avg ticket |
+|---|---:|---:|---:|
+| V01 Harbour Bar | 82 | 2,646.78 | 32.28 |
+| V02 Anatolia Kitchen | 68 | 2,388.79 | 35.13 |
+| V03 Rooftop 33 | 29 | 1,020.81 | 35.20 |
+
+Produce more events:
+
+```bash
+make produce                        # re-sends the same seed-42 batch -> 0 new orders, all duplicates!
+make produce SEED=43 EVENTS=500     # fresh batch with new order/event ids
+docker compose run --rm --no-deps consumer summary
+```
+
+> Re-sending seed 42 is a deliberate idempotency demo: the sink keeps 179 orders while the
+> duplicate counters in `ops.event_log` grow.
+
+## Local development (without app containers)
+
+Start only Kafka and Postgres, then run the CLI on your host:
+
+```bash
+docker compose up -d --wait kafka postgres
+python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/fnb-stream init                              # schema + topics (idempotent)
+.venv/bin/fnb-stream produce --events 50               # defaults to localhost:9092
+.venv/bin/fnb-stream consume --idle-timeout 10 --max-messages 55
+.venv/bin/fnb-stream summary
+```
+
+Environment variables (defaults match the Compose host ports):
+
+| Variable | Default |
+|---|---|
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` |
+| `KAFKA_TOPIC` | `pos.order-events` |
+| `KAFKA_DLQ_TOPIC` | `pos.order-events.dlq` |
+| `KAFKA_GROUP_ID` | `fnb-pos-streaming` |
+| `POSTGRES_DSN` | `postgresql://fnb:fnb@localhost:5432/fnb_streaming` |
+
+## Inspect the sink
+
+```bash
+docker compose exec -T postgres psql -U fnb -d fnb_streaming -c \
+  "select venue_id, orders_count, net_revenue, avg_ticket from core.venue_revenue_summary order by venue_id;"
+
+docker compose exec -T postgres psql -U fnb -d fnb_streaming -c \
+  "select outcome, count(*) from ops.event_log group by 1 order by 1;"
+
+docker compose exec -T postgres psql -U fnb -d fnb_streaming -c \
+  "select errors, count(*) from ops.dead_letters group by 1 order by 2 desc;"
+```
+
+PostgreSQL objects:
+
+| Schema | Object | Purpose |
+|---|---|---|
+| `core` | `orders` | Validated orders; `event_id` PK, `order_id` unique business key |
+| `core` | `order_items` | Line items with quantities, prices, discounts, gross/net amounts |
+| `core` | `venue_revenue_summary` (view) | Orders, net revenue, discounts, avg ticket per venue |
+| `ops` | `event_log` | Append-only audit of every handled valid delivery (`inserted` / `duplicate`) |
+| `ops` | `dead_letters` | Audit of rejected messages with error codes per source offset |
+
+## Testing
+
+```bash
+make test                 # 28 fast unit tests (no Kafka/Postgres needed)
+make test-integration     # starts kafka+postgres, runs the full integration test
+make lint                 # Ruff
+```
+
+- **Unit tests:** 12 validator tests (envelope/item errors, rounding, timezones, malformed
+  JSON), 6 generator tests (determinism, injected mutations, duplicates), 2 producer tests
+  (dry-run summary, delivery failure), 8 consumer tests (insert/duplicate, DLQ headers +
+  audit, DLQ failure, committed offsets, no commit on processing failure, idle timeout,
+  empty message).
+- **Integration test (`tests/test_integration.py`):** starts from a clean sink, produces a
+  mixed batch to a real Kafka topic, consumes it with `max_messages`, verifies PostgreSQL
+  rows/revenue reconciliation, validates DLQ headers, then replays **all** messages with a
+  new consumer group and asserts **0 new orders** and no duplicated line items. It resets
+  the `core`/`ops` tables, so use it on a test/local database.
+
+CI (GitHub Actions) runs Ruff, the unit suite, starts Kafka + PostgreSQL via Compose, runs
+the integration test, and builds the application image on every push and pull request.
+
+## Project structure
+
+```text
+.
+├── src/fnb_streaming/
+│   ├── config.py          # env-driven StreamConfig with localhost defaults
+│   ├── models.py          # OrderEvent / OrderItem domain models (Decimal money)
+│   ├── validation.py      # pure validator with stable error codes + totals
+│   ├── generator.py       # deterministic POS generator + invalid/duplicate injection
+│   ├── producer.py        # idempotent Kafka producer wrapper + delivery tracking
+│   ├── kafka_admin.py     # idempotent topic creation / cleanup helpers
+│   ├── schema.py          # PostgreSQL DDL (core + ops schemas)
+│   ├── sink.py            # PostgresSink: idempotent upserts, DLQ audit, summary
+│   ├── consumer.py        # validate -> DLQ/sink -> manual offset commit loop
+│   └── cli.py             # `fnb-stream` init / produce / consume / summary
+├── tests/                 # unit tests + integration test
+├── docs/architecture.md   # event flow, schemas, validation, failure matrix
+├── Dockerfile             # non-root python:3.12-slim image
+├── docker-compose.yml     # Kafka KRaft, Postgres, app-init, consumer, producer
+├── Makefile               # up / produce / summary / test / test-integration
+└── .github/workflows/ci.yml
+```
+
+## Design decisions
+
+- **At-least-once + idempotent sink = exactly-once effect:** offsets are committed manually
+  after handling; orders are unique by `event_id` and `order_id`, so crash/redelivery or
+  producer duplicates cannot create double orders.
+- **Quarantine with diagnostics:** bad messages never block a partition; they get a DLQ
+  message with error headers plus a database audit row for easy replay/analysis.
+- **Commit only after DLQ delivery:** the DLQ producer is flushed synchronously before the
+  offset is committed (invalid messages are rare, so the latency cost is acceptable).
+- **Transactional sink writes:** order, items and `ops.event_log` are written in one
+  PostgreSQL transaction; a failure rolls back and leaves the offset uncommitted.
+- **Strict, pure validation:** no Kafka/DB imports in `validation.py`, all errors collected
+  per message, `Decimal` money math with half-up rounding, NaN/Infinity JSON rejected.
+- **KRaft single-node for local dev:** Kafka 3.9 without ZooKeeper, dual listeners
+  (`kafka:29092` inside Compose, `localhost:9092` for host CLI/tests), no auto topic creation.
+- **Deterministic demo:** seeded producer makes demos and tests reproducible; re-running the
+  same seed is a built-in duplicate-delivery test.
+
+## Next steps
+
+- Add a replay CLI for dead letters (inspect, fix and re-produce to the main topic).
+- Add Prometheus metrics / health endpoint and a retry topic with backoff for transient
+  downstream failures.
+- Add Schema Registry + Avro/Protobuf contract enforcement.
+- Stream live aggregates with Kafka Streams / Flink or push curated orders to the
+  `pyspark-fnb-analytics` lakehouse.
 
 ## License
 
