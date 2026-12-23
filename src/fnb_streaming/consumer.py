@@ -50,19 +50,23 @@ class PosConsumer:
         self.config = config
         self.stats = ConsumerStats()
         self._dlq_errors: list[str] = []
-        self._consumer = consumer if consumer is not None else Consumer(
-            {
-                "bootstrap.servers": config.bootstrap_servers,
-                "group.id": config.group_id,
-                "client.id": f"{config.group_id}-consumer",
-                "auto.offset.reset": "earliest",
-                "enable.auto.commit": False,
-                "enable.auto.offset.store": False,
-                "allow.auto.create.topics": False,
-                "max.poll.interval.ms": 300000,
-                "session.timeout.ms": 30000,
-            }
-        )
+        if consumer is None:
+            self._consumer = Consumer(
+                {
+                    "bootstrap.servers": config.bootstrap_servers,
+                    "group.id": config.group_id,
+                    "client.id": f"{config.group_id}-consumer",
+                    "auto.offset.reset": "earliest",
+                    "enable.auto.commit": False,
+                    "enable.auto.offset.store": False,
+                    "allow.auto.create.topics": False,
+                    "max.poll.interval.ms": 300000,
+                    "session.timeout.ms": 30000,
+                }
+            )
+            self._consumer.subscribe([config.topic])
+        else:
+            self._consumer = consumer
         self._dlq_producer = dlq_producer if dlq_producer is not None else Producer(
             {
                 "bootstrap.servers": config.bootstrap_servers,
@@ -103,6 +107,10 @@ class PosConsumer:
             raise DlqPublishError(
                 f"DLQ delivery failed: remaining={remaining}, errors={self._dlq_errors}"
             )
+
+    def ensure_ready(self) -> None:
+        """Make sure the sink schema exists before consuming."""
+        self._sink.ensure_schema()
 
     def process_message(self, message: Any) -> str:
         """Handle one Kafka message and return ``inserted``, ``duplicate`` or ``dead_letter``."""
