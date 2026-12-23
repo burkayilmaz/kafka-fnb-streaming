@@ -2,6 +2,8 @@
 
 PYTHON ?= python3.12
 STREAM ?= .venv/bin/fnb-stream
+EVENTS ?= 200
+SEED ?= 42
 
 help:
 	@echo "Targets:"
@@ -41,7 +43,7 @@ down:
 	docker compose down
 
 produce:
-	docker compose --profile demo run --rm producer
+	docker compose run --rm producer produce --events $(EVENTS) --seed $(SEED)
 
 summary:
 	docker compose run --rm --no-deps consumer summary
