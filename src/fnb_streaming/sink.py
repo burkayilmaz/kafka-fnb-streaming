@@ -1,0 +1,187 @@
+"""PostgreSQL sink: idempotent order/item persistence, DLQ audit and summary queries."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import psycopg
+
+from fnb_streaming.models import OrderEvent
+from fnb_streaming.schema import SCHEMA_STATEMENTS
+
+logger = logging.getLogger(__name__)
+
+INSERT_ORDER_SQL = """
+INSERT INTO core.orders (
+    event_id, order_id, venue_id, customer_id, channel, table_size,
+    payment_method, order_ts, gross_revenue, discount_amount, net_revenue
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+ON CONFLICT DO NOTHING
+RETURNING order_id
+"""
+
+INSERT_ITEM_SQL = """
+INSERT INTO core.order_items (
+    order_id, line_no, item_id, quantity, unit_price, discount_pct, line_gross, line_net
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+"""
+
+INSERT_EVENT_LOG_SQL = """
+INSERT INTO ops.event_log (event_id, order_id, outcome)
+VALUES (%s, %s, %s)
+"""
+
+INSERT_DEAD_LETTER_SQL = """
+INSERT INTO ops.dead_letters (topic, partition, "offset", key, payload, errors)
+VALUES (%s, %s, %s, %s, %s, %s)
+ON CONFLICT (topic, partition, "offset") DO NOTHING
+"""
+
+
+class PostgresSink:
+    """Stateful sink around a psycopg connection.
+
+    Orders are idempotent by ``event_id`` and business key ``order_id``: inserting an order
+    and its items plus the audit row happens in one transaction. Duplicate deliveries
+    insert nothing into ``core.orders`` and are recorded as ``duplicate`` in ``ops.event_log``.
+    """
+
+    def __init__(self, dsn: str) -> None:
+        self.dsn = dsn
+        self._conn: psycopg.Connection | None = None
+
+    def connect(self) -> psycopg.Connection:
+        if self._conn is None or self._conn.closed:
+            self._conn = psycopg.connect(self.dsn, autocommit=False)
+            logger.info("Connected to PostgreSQL sink")
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn is not None and not self._conn.closed:
+            self._conn.close()
+        self._conn = None
+
+    def ensure_schema(self) -> None:
+        conn = self.connect()
+        with conn.transaction():
+            for statement in SCHEMA_STATEMENTS:
+                conn.execute(statement)
+        logger.info("PostgreSQL schema is ready")
+
+    def insert_order(self, event: OrderEvent) -> bool:
+        """Persist one validated order atomically.
+
+        Returns ``True`` when this delivery inserted the order, ``False`` when it was an
+        idempotent duplicate (same ``event_id`` or ``order_id`` already present).
+        """
+        conn = self.connect()
+        with conn.transaction():
+            cursor = conn.execute(
+                INSERT_ORDER_SQL,
+                (
+                    event.event_id,
+                    event.order_id,
+                    event.venue_id,
+                    event.customer_id,
+                    event.channel,
+                    event.table_size,
+                    event.payment_method,
+                    event.event_time,
+                    event.gross_revenue,
+                    event.discount_amount,
+                    event.net_revenue,
+                ),
+            )
+            inserted = cursor.fetchone() is not None
+            if inserted:
+                with conn.cursor() as item_cursor:
+                    item_cursor.executemany(
+                        INSERT_ITEM_SQL,
+                        [
+                            (
+                                event.order_id,
+                                item.line_no,
+                                item.item_id,
+                                item.quantity,
+                                item.unit_price,
+                                item.discount_pct,
+                                item.line_gross,
+                                item.line_net,
+                            )
+                            for item in event.items
+                        ],
+                    )
+            conn.execute(
+                INSERT_EVENT_LOG_SQL,
+                (event.event_id, event.order_id, "inserted" if inserted else "duplicate"),
+            )
+        return inserted
+
+    def record_dead_letter(
+        self,
+        *,
+        topic: str,
+        partition: int,
+        offset: int,
+        key: str | None,
+        payload: str,
+        errors: list[str],
+    ) -> None:
+        conn = self.connect()
+        with conn.transaction():
+            conn.execute(
+                INSERT_DEAD_LETTER_SQL,
+                (topic, partition, offset, key, payload, errors),
+            )
+
+    def summary(self) -> dict[str, Any]:
+        """Return sink visibility counters used by the CLI and smoke tests."""
+        conn = self.connect()
+        with conn.transaction():
+            orders_count = conn.execute("SELECT count(*) FROM core.orders").fetchone()[0]
+            items_count = conn.execute("SELECT count(*) FROM core.order_items").fetchone()[0]
+            orders = conn.execute(
+                """
+                SELECT
+                    coalesce(sum(net_revenue), 0)::numeric(14, 2),
+                    coalesce(sum(discount_amount), 0)::numeric(14, 2)
+                FROM core.orders
+                """
+            ).fetchone()
+            insertions, duplicates = conn.execute(
+                """
+                SELECT
+                    count(*) FILTER (WHERE outcome = 'inserted'),
+                    count(*) FILTER (WHERE outcome = 'duplicate')
+                FROM ops.event_log
+                """
+            ).fetchone()
+            dead_letters = conn.execute("SELECT count(*) FROM ops.dead_letters").fetchone()[0]
+            venues = conn.execute(
+                """
+                SELECT venue_id, orders_count, net_revenue, discount_amount, avg_ticket
+                FROM core.venue_revenue_summary
+                ORDER BY venue_id
+                """
+            ).fetchall()
+
+        return {
+            "orders_count": orders_count,
+            "order_items_count": items_count,
+            "net_revenue": float(orders[0]),
+            "discount_amount": float(orders[1]),
+            "event_log_inserted": insertions,
+            "event_log_duplicate": duplicates,
+            "dead_letters_count": dead_letters,
+            "venues": [
+                {
+                    "venue_id": row[0],
+                    "orders_count": row[1],
+                    "net_revenue": float(row[2]),
+                    "discount_amount": float(row[3]),
+                    "avg_ticket": float(row[4]),
+                }
+                for row in venues
+            ],
+        }
