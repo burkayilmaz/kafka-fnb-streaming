@@ -10,11 +10,13 @@ import sys
 import threading
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 
 from fnb_streaming.config import StreamConfig
 from fnb_streaming.consumer import PosConsumer
 from fnb_streaming.kafka_admin import ensure_topics
 from fnb_streaming.producer import produce_demo_batch
+from fnb_streaming.replay import DlqReplayer, ReplayError, parse_fix
 from fnb_streaming.sink import PostgresSink
 
 logger = logging.getLogger(__name__)
@@ -84,6 +86,62 @@ def build_parser() -> argparse.ArgumentParser:
 
     summary_parser = subparsers.add_parser("summary", help="Print sink counts from PostgreSQL")
     summary_parser.add_argument("--dsn", default=None, help="PostgreSQL DSN")
+
+    dlq_parser = subparsers.add_parser("dlq", help="Inspect, fix and replay dead letters")
+    dlq_subparsers = dlq_parser.add_subparsers(dest="dlq_command", required=True)
+
+    dlq_list_parser = dlq_subparsers.add_parser(
+        "list", help="List dead letters from the PostgreSQL audit table"
+    )
+    dlq_list_parser.add_argument("--dsn", default=None, help="PostgreSQL DSN")
+    dlq_list_parser.add_argument("--limit", type=int, default=50)
+    dlq_list_parser.add_argument("--error", default=None, help="Only this error code")
+    dlq_list_parser.add_argument(
+        "--unreplayed", action="store_true", help="Only dead letters without a replay"
+    )
+    dlq_list_parser.add_argument(
+        "--full", action="store_true", help="Include full payloads instead of previews"
+    )
+
+    dlq_show_parser = dlq_subparsers.add_parser(
+        "show", help="Show one dead letter with its full payload"
+    )
+    dlq_show_parser.add_argument("id", type=int)
+    dlq_show_parser.add_argument("--dsn", default=None, help="PostgreSQL DSN")
+
+    dlq_replay_parser = dlq_subparsers.add_parser(
+        "replay", help="Validate fixed dead letters and re-produce them to the main topic"
+    )
+    add_config_args(dlq_replay_parser)
+    selection = dlq_replay_parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument(
+        "--id",
+        type=int,
+        action="append",
+        dest="ids",
+        metavar="ID",
+        help="Dead letter id (repeatable)",
+    )
+    selection.add_argument("--all", action="store_true", help="Select all dead letters")
+    selection.add_argument("--error", default=None, help="Select dead letters with this error code")
+    dlq_replay_parser.add_argument(
+        "--fix",
+        action="append",
+        default=[],
+        metavar="PATH=VALUE",
+        help="Patch a payload field, e.g. venue_id=V01 or items[0].quantity=2 (repeatable)",
+    )
+    dlq_replay_parser.add_argument(
+        "--payload-file",
+        default=None,
+        help="Use this file as the corrected payload (only when replaying one dead letter)",
+    )
+    dlq_replay_parser.add_argument("--dry-run", action="store_true")
+    dlq_replay_parser.add_argument(
+        "--include-replayed",
+        action="store_true",
+        help="Replay dead letters that already have a replay record",
+    )
 
     return parser
 
@@ -203,6 +261,90 @@ def _cmd_summary(args: argparse.Namespace) -> int:
     return 0
 
 
+def _truncate(text: str, limit: int = 120) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def _cmd_dlq(args: argparse.Namespace) -> int:
+    if args.dlq_command == "list":
+        config = _config_from_args(args)
+        sink = PostgresSink(config.postgres_dsn)
+        try:
+            records = sink.list_dead_letters(
+                limit=args.limit,
+                error=args.error,
+                include_replayed=not args.unreplayed,
+            )
+        finally:
+            sink.close()
+        if not args.full:
+            for record in records:
+                record["payload"] = _truncate(record["payload"])
+        print(json.dumps(records, indent=2))
+        return 0
+
+    if args.dlq_command == "show":
+        config = _config_from_args(args)
+        sink = PostgresSink(config.postgres_dsn)
+        try:
+            record = sink.get_dead_letter(args.id)
+        finally:
+            sink.close()
+        if record is None:
+            raise ReplayError(f"Dead letter id={args.id} not found")
+        print(json.dumps(record, indent=2))
+        return 0
+
+    if args.dlq_command == "replay":
+        config = _config_from_args(args)
+        fixes = [parse_fix(spec) for spec in args.fix]
+        payload_text: str | None = None
+        if args.payload_file is not None:
+            try:
+                payload_text = Path(args.payload_file).read_text(encoding="utf-8")
+            except OSError as exc:
+                raise ReplayError(
+                    f"Could not read --payload-file {args.payload_file}: {exc}"
+                ) from exc
+
+        sink = PostgresSink(config.postgres_dsn)
+        replayer: DlqReplayer | None = None
+        try:
+            if args.ids:
+                records = []
+                for dead_letter_id in dict.fromkeys(args.ids):
+                    record = sink.get_dead_letter(dead_letter_id)
+                    if record is None:
+                        raise ReplayError(f"Dead letter id={dead_letter_id} not found")
+                    records.append(record)
+            else:
+                records = sink.list_dead_letters(limit=None, error=args.error)
+            if payload_text is not None and len(records) != 1:
+                raise ReplayError(
+                    "--payload-file can only be used when replaying exactly one dead letter"
+                )
+            replayer = DlqReplayer(config, sink=sink)
+            summary = replayer.replay_dead_letters(
+                records,
+                fixes=fixes,
+                payload_text=payload_text,
+                dry_run=args.dry_run,
+                include_replayed=args.include_replayed,
+            )
+        finally:
+            if replayer is not None:
+                replayer.close()
+            else:
+                sink.close()
+
+        print(json.dumps(summary, indent=2))
+        return 0 if summary["invalid"] == 0 else 1
+
+    raise ReplayError(f"Unknown dlq command: {args.dlq_command}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -234,6 +376,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_consume(args)
         if args.command == "summary":
             return _cmd_summary(args)
+        if args.command == "dlq":
+            return _cmd_dlq(args)
     except Exception as exc:  # noqa: BLE001 - CLI should return a clean non-zero exit
         logger.error("%s", exc)
         return 1

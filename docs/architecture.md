@@ -23,6 +23,39 @@ consumer.py (group: fnb-pos-streaming)
   └─ commit offset only after the message was handled successfully
 ```
 
+## Dead-letter replay flow
+
+```text
+ops.dead_letters (PostgreSQL audit: id, source offsets, key, payload, errors)
+        │  fnb-stream dlq list / show
+        ▼
+replay.py (fnb-stream dlq replay)
+  ├─ selection: --id (repeatable) | --all | --error CODE
+  ├─ skip records with an existing replay unless --include-replayed
+  ├─ fixes: --fix PATH=VALUE (JSON-parsed values, nested keys, list indexes)
+  │         or --payload-file FILE (single record, e.g. malformed JSON)
+  ├─ validate_event(fixed payload) ── still invalid → reported, not produced, exit 1
+  └─ valid → produce pos.order-events with the original key (or order_id fallback)
+             + headers: x-replay-dead-letter-id, x-replay-source-topic,
+                        x-replay-source-partition, x-replay-source-offset
+             + insert ops.dead_letter_replays audit row after broker ack
+        │
+        ▼
+consumer group picks up the replay on its next poll → normal validate → sink path
+```
+
+- Replays are validated with the same pure validator as the consumer; nothing that would
+  immediately dead-letter again is produced.
+- `--dry-run` runs selection, fixes and validation and returns per-record statuses
+  (`would_replay`, `invalid`, `skipped_already_replayed`) without touching Kafka or
+  `ops.dead_letter_replays`.
+- The original DLQ message and `ops.dead_letters` row are immutable; replay history lives in
+  `ops.dead_letter_replays` (`dead_letter_id`, `event_id`, `order_id`, `replayed_payload`,
+  `replayed_at`).
+- Delivery is acknowledged per record before its replay ledger row is written. If a delivery
+  fails, the command returns non-zero and that record is not recorded; replaying again is
+  safe because the sink is idempotent by `event_id` / `order_id`.
+
 ## Topics and Kafka settings
 
 | Topic | Partitions | Retention | Purpose |
@@ -113,7 +146,15 @@ and a `duplicate` audit row is written in the same transaction.
 Audit of DLQ messages: source `topic`, `partition`, `offset`, key, raw payload, `errors
 TEXT[]`, created timestamp. `UNIQUE (topic, partition, "offset")` with
 `ON CONFLICT DO NOTHING` makes audit writes idempotent when a message is redelivered
-(e.g., after a consumer group replay or crash before commit).
+(e.g., after a consumer group replay or crash before commit). Rows are never updated or
+deleted by replay.
+
+### `ops.dead_letter_replays`
+
+Audit ledger of delivered replays: `dead_letter_id` (FK to `ops.dead_letters(id) ON DELETE
+CASCADE`), `event_id`, `order_id`, `replayed_payload` (the fixed JSON sent back to the main
+topic) and `replayed_at`. A dead letter is treated as already replayed when it has at least
+one ledger row; `dlq replay` skips such records unless `--include-replayed` is passed.
 
 ### `core.venue_revenue_summary` (view)
 
@@ -135,6 +176,10 @@ once** via idempotency keys.
 | Crash after DB commit before offset commit | Message redelivered after restart; sink detects duplicate → no double-count |
 | Consumer SIGTERM/SIGINT | Signal handler sets stop event; finishes current message, commits, closes consumer/producer/sink |
 | Old consumer group replays whole topic | All valid deliveries become duplicates; DLQ audit rows unchanged thanks to source-offset uniqueness |
+| Replay after fixes is still invalid | Record reported as `invalid` with validator error codes; nothing produced; CLI exits non-zero |
+| Replay delivery fails | `ReplayError`; no `ops.dead_letter_replays` row for that record; re-running the replay is safe (idempotent sink) |
+| Same dead letter replayed again | Skipped by default (`replay_count > 0`); `--include-replayed` re-produces it and the sink records a duplicate |
+| Malformed JSON dead letter | Cannot be patched with `--fix`; supply corrected JSON via `--payload-file` for a single record |
 
 ## Graceful shutdown
 
@@ -148,8 +193,9 @@ message silently skipped (it will be reprocessed and deduplicated if necessary).
   env values. Inside Compose, apps use `kafka:29092` and `postgres:5432`.
 - `app-init` waits for both services to be healthy (`depends_on` healthchecks), applies the
   schema and creates topics before `consumer`/`producer` start.
-- The integration test truncates `core.order_items`, `core.orders`, `ops.event_log` and
-  `ops.dead_letters` and uses unique topic/group names per test, then deletes the topics.
+- The integration test truncates `core.order_items`, `core.orders`, `ops.event_log`,
+  `ops.dead_letter_replays` and `ops.dead_letters` and uses unique topic/group names per
+  test, then deletes the topics.
 - The integration test is skipped unless `RUN_INTEGRATION=1` (prevents accidental DB
   truncation when running plain `pytest`).
 
@@ -161,4 +207,5 @@ message silently skipped (it will be reprocessed and deduplicated if necessary).
 | `test_generator.py` | seed determinism, duplicate payload equality, all invalid mutations fail validation, argument validation |
 | `test_producer.py` | dry-run counts, delivery failure → `ProducerError` |
 | `test_consumer.py` | insert/duplicate, DLQ headers + source metadata + audit, DLQ failure, commit ordering, no commit on failed insert, idle timeout, empty value |
-| `test_integration.py` | real Kafka + Postgres: produce → consume → DB reconciliation → DLQ headers → full replay idempotency |
+| `test_replay.py` | fix path parsing, JSON coercion, nested fixes, validation before/after fixes, payload-file override, key fallback, dry-run, skip/include replayed, delivery failure handling, DLQ CLI parsing |
+| `test_integration.py` | real Kafka + Postgres: produce → consume → DB reconciliation → DLQ headers → full replay idempotency; DLQ inspect → fix → replay → consumer pickup + replay ledger |

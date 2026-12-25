@@ -57,6 +57,18 @@ CREATE TABLE IF NOT EXISTS ops.dead_letters (
     UNIQUE (topic, partition, "offset")
 );
 
+CREATE TABLE IF NOT EXISTS ops.dead_letter_replays (
+    id BIGSERIAL PRIMARY KEY,
+    dead_letter_id BIGINT NOT NULL REFERENCES ops.dead_letters(id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    replayed_payload TEXT NOT NULL,
+    replayed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_dead_letter_replays_dead_letter_id
+    ON ops.dead_letter_replays (dead_letter_id);
+
 CREATE OR REPLACE VIEW core.venue_revenue_summary AS
 SELECT
     venue_id,

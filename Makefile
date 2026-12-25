@@ -1,10 +1,11 @@
-.PHONY: help setup test test-integration lint up down produce summary logs clean
+.PHONY: help setup test test-integration lint up down produce summary logs dlq-list dlq-replay clean
 
 PYTHON ?= python3.12
 STREAM ?= .venv/bin/fnb-stream
 EVENTS ?= 200
 SEED ?= 42
 START_INDEX ?= 1
+ARGS ?=
 
 help:
 	@echo "Targets:"
@@ -15,6 +16,8 @@ help:
 	@echo "  up                Start Kafka, Postgres, init and consumer (docker compose)"
 	@echo "  produce           Produce a demo batch (EVENTS=200 SEED=42 START_INDEX=1)"
 	@echo "  summary           Print sink summary from Postgres"
+	@echo "  dlq-list          List dead letters (ARGS=\"--unreplayed --error unknown_venue\")"
+	@echo "  dlq-replay        Replay dead letters (ARGS=\"--id 4 --fix venue_id=V01 --dry-run\")"
 	@echo "  logs              Follow consumer logs"
 	@echo "  down              Stop Compose stack"
 	@echo "  clean             Remove caches and local build artifacts"
@@ -48,6 +51,12 @@ produce:
 
 summary:
 	docker compose run --rm --no-deps consumer summary
+
+dlq-list:
+	docker compose run --rm --no-deps consumer dlq list $(ARGS)
+
+dlq-replay:
+	docker compose run --rm --no-deps consumer dlq replay $(ARGS)
 
 logs:
 	docker compose logs -f consumer

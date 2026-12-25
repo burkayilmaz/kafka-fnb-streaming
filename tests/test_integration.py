@@ -23,6 +23,7 @@ from fnb_streaming.consumer import PosConsumer  # noqa: E402
 from fnb_streaming.generator import generate_batch, summarize_batch  # noqa: E402
 from fnb_streaming.kafka_admin import delete_topics, ensure_topics  # noqa: E402
 from fnb_streaming.producer import PosProducer  # noqa: E402
+from fnb_streaming.replay import DlqReplayer, parse_fix  # noqa: E402
 from fnb_streaming.sink import PostgresSink  # noqa: E402
 from fnb_streaming.validation import validate_event  # noqa: E402
 
@@ -46,8 +47,8 @@ def integration_config():
     sink.close()
     with psycopg.connect(config.postgres_dsn, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE TABLE core.order_items, core.orders, ops.event_log, ops.dead_letters "
-            "RESTART IDENTITY"
+            "TRUNCATE TABLE core.order_items, core.orders, ops.event_log, "
+            "ops.dead_letter_replays, ops.dead_letters RESTART IDENTITY"
         )
     ensure_topics(
         config.bootstrap_servers, {config.topic: 3, config.dlq_topic: 1}
@@ -262,3 +263,92 @@ def test_end_to_end_streaming_with_dlq_and_idempotent_redelivery(
     )
     # Same source topic/partition/offset -> dead-letter audit rows are idempotent too.
     assert summary_after["dead_letters_count"] == expected_dead_letters
+
+
+def test_dlq_inspect_fix_and_replay_to_main_topic(integration_config: StreamConfig) -> None:
+    config = integration_config
+    messages = generate_batch(
+        9, seed=7, duplicate_rate=0, invalid_rate=1.0, malformed_rate=0
+    )
+    counts = summarize_batch(messages)
+    assert counts["invalid"] == 9
+
+    producer = PosProducer(config.bootstrap_servers, config.topic)
+    try:
+        producer.send_batch(messages)
+    finally:
+        producer.close()
+
+    with PosConsumer(config) as consumer:
+        stats = consumer.run(max_messages=9, idle_timeout_seconds=30.0)
+    assert stats.dead_lettered == 9
+    assert stats.inserted == 0
+
+    sink = PostgresSink(config.postgres_dsn)
+    try:
+        dead_letters = sink.list_dead_letters(limit=None)
+        assert len(dead_letters) == 9
+        assert all(record["replay_count"] == 0 for record in dead_letters)
+        venue_letter = next(
+            record for record in dead_letters if record["errors"] == ["unknown_venue"]
+        )
+        assert sink.list_dead_letters(limit=None, error="unknown_venue") == [venue_letter]
+
+        fixes = [parse_fix("venue_id=V01")]
+        with DlqReplayer(config) as replayer:
+            dry_summary = replayer.replay_dead_letters(
+                [venue_letter], fixes=fixes, dry_run=True
+            )
+        assert dry_summary["planned"] == 1
+        assert dry_summary["replayed"] == 0
+        assert dry_summary["results"][0]["status"] == "would_replay"
+
+        with DlqReplayer(config) as replayer:
+            replay_summary = replayer.replay_dead_letters([venue_letter], fixes=fixes)
+        assert replay_summary["replayed"] == 1
+        assert replay_summary["invalid"] == 0
+        result = replay_summary["results"][0]
+        assert result["status"] == "replayed"
+        assert result["order_id"] == venue_letter["key"]
+
+        updated = sink.get_dead_letter(venue_letter["id"])
+        assert updated is not None
+        assert updated["replay_count"] == 1
+        assert updated["last_replayed_at"] is not None
+        unreplayed = sink.list_dead_letters(limit=None, include_replayed=False)
+        assert len(unreplayed) == 8
+        assert venue_letter["id"] not in {record["id"] for record in unreplayed}
+
+        with DlqReplayer(config) as replayer:
+            duplicate_summary = replayer.replay_dead_letters([updated], fixes=fixes)
+        assert duplicate_summary["skipped"] == 1
+        assert duplicate_summary["replayed"] == 0
+    finally:
+        sink.close()
+
+    # The running consumer group resumes from its committed offsets and handles the replay.
+    with PosConsumer(config) as consumer:
+        replay_stats = consumer.run(max_messages=1, idle_timeout_seconds=30.0)
+    assert replay_stats.consumed == 1
+    assert replay_stats.inserted == 1
+    assert replay_stats.dead_lettered == 0
+
+    sink = PostgresSink(config.postgres_dsn)
+    try:
+        summary_after = sink.summary()
+    finally:
+        sink.close()
+
+    assert summary_after["orders_count"] == 1
+    assert summary_after["dead_letters_count"] == 9
+    with psycopg.connect(config.postgres_dsn) as conn:
+        order_row = conn.execute(
+            "SELECT event_id, order_id, venue_id FROM core.orders"
+        ).fetchone()
+        replay_rows = conn.execute(
+            "SELECT dead_letter_id, event_id, order_id FROM ops.dead_letter_replays"
+        ).fetchall()
+    assert order_row == (result["event_id"], result["order_id"], "V01")
+    assert replay_rows == [
+        (venue_letter["id"], result["event_id"], result["order_id"])
+    ]

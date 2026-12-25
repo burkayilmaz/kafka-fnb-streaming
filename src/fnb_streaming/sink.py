@@ -38,6 +38,35 @@ VALUES (%s, %s, %s, %s, %s, %s)
 ON CONFLICT (topic, partition, "offset") DO NOTHING
 """
 
+INSERT_REPLAY_SQL = """
+INSERT INTO ops.dead_letter_replays (dead_letter_id, event_id, order_id, replayed_payload)
+VALUES (%s, %s, %s, %s)
+"""
+
+SELECT_DEAD_LETTERS_SQL = """
+SELECT dl.id, dl.topic, dl.partition, dl."offset", dl.key, dl.payload, dl.errors,
+       dl.created_at,
+       count(r.id) AS replay_count,
+       max(r.replayed_at) AS last_replayed_at
+FROM ops.dead_letters dl
+LEFT JOIN ops.dead_letter_replays r ON r.dead_letter_id = dl.id
+"""
+
+
+def _dead_letter_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "id": int(row[0]),
+        "source_topic": row[1],
+        "source_partition": int(row[2]),
+        "source_offset": int(row[3]),
+        "key": row[4],
+        "payload": row[5],
+        "errors": list(row[6] or []),
+        "created_at": row[7].isoformat() if row[7] is not None else None,
+        "replay_count": int(row[8]),
+        "last_replayed_at": row[9].isoformat() if row[9] is not None else None,
+    }
+
 
 class PostgresSink:
     """Stateful sink around a psycopg connection.
@@ -133,6 +162,66 @@ class PostgresSink:
             conn.execute(
                 INSERT_DEAD_LETTER_SQL,
                 (topic, partition, offset, key, payload, errors),
+            )
+
+    def list_dead_letters(
+        self,
+        *,
+        limit: int | None = 50,
+        error: str | None = None,
+        include_replayed: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Return dead letters ordered by id with their replay counters."""
+        where = ""
+        params: list[Any] = []
+        if error is not None:
+            where = "WHERE %s = ANY(dl.errors)"
+            params.append(error)
+        having = "" if include_replayed else "HAVING count(r.id) = 0"
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = "LIMIT %s"
+            params.append(limit)
+
+        query = f"""
+            {SELECT_DEAD_LETTERS_SQL}
+            {where}
+            GROUP BY dl.id
+            {having}
+            ORDER BY dl.id
+            {limit_sql}
+        """
+        conn = self.connect()
+        with conn.transaction():
+            rows = conn.execute(query, params or None).fetchall()
+        return [_dead_letter_to_dict(row) for row in rows]
+
+    def get_dead_letter(self, dead_letter_id: int) -> dict[str, Any] | None:
+        """Return one dead letter by id, or ``None`` when it does not exist."""
+        query = f"""
+            {SELECT_DEAD_LETTERS_SQL}
+            WHERE dl.id = %s
+            GROUP BY dl.id
+        """
+        conn = self.connect()
+        with conn.transaction():
+            row = conn.execute(query, (dead_letter_id,)).fetchone()
+        return _dead_letter_to_dict(row) if row is not None else None
+
+    def record_replay(
+        self,
+        *,
+        dead_letter_id: int,
+        event_id: str,
+        order_id: str,
+        replayed_payload: str,
+    ) -> None:
+        """Record one successfully delivered replay in the audit ledger."""
+        conn = self.connect()
+        with conn.transaction():
+            conn.execute(
+                INSERT_REPLAY_SQL,
+                (dead_letter_id, event_id, order_id, replayed_payload),
             )
 
     def summary(self) -> dict[str, Any]:

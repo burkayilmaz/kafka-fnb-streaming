@@ -9,7 +9,8 @@
 
 Event-driven F&B POS streaming pipeline built with **Apache Kafka**, **Python** and
 **PostgreSQL**: a deterministic POS event producer, a validating consumer with a
-**dead-letter queue (DLQ)**, and an **idempotent PostgreSQL sink**.
+**dead-letter queue (DLQ)**, an **idempotent PostgreSQL sink** and a **DLQ replay CLI** to
+inspect, fix and re-produce rejected messages.
 
 ## Why this project
 
@@ -25,6 +26,9 @@ This repo demonstrates a production-style streaming backbone that answers those 
   headers + a PostgreSQL audit table, and writes valid orders/items transactionally.
 - **Idempotent sink** relies on primary/business keys, `ON CONFLICT DO NOTHING` and manual
   offset commits *after* success → at-least-once delivery with exactly-once **effect**.
+- **Replay CLI** lists dead letters, applies explicit payload fixes (`--fix`, `--payload-file`),
+  re-validates them with the same validator and re-produces valid ones to the main topic
+  with replay lineage headers and an audit row in `ops.dead_letter_replays`.
 
 ## Architecture
 
@@ -48,9 +52,9 @@ Detailed design, validation rules, schemas and failure matrix:
 | Broker | Apache Kafka 3.9 in KRaft mode (no ZooKeeper), Docker Compose |
 | Producer / Consumer | Python 3.12 + `confluent-kafka` (librdkafka) |
 | Sink | PostgreSQL 16 + `psycopg` 3 |
-| Reliability | DLQ topic with error headers, manual offset commits, idempotent upserts, audit tables |
+| Reliability | DLQ topic with error headers, manual offset commits, idempotent upserts, audit tables, replay CLI |
 | Packaging | Non-root `python:3.12-slim` image, `fnb-stream` CLI, Docker Compose stack |
-| Testing | 29 unit tests + Kafka/Postgres integration test (DLQ + full redelivery), Ruff, GitHub Actions |
+| Testing | 47 unit tests + 2 Kafka/Postgres integration tests (DLQ + replay + full redelivery), Ruff, GitHub Actions |
 
 ## Event contract
 
@@ -191,12 +195,60 @@ PostgreSQL objects:
 | `core` | `venue_revenue_summary` (view) | Orders, net revenue, discounts, avg ticket per venue |
 | `ops` | `event_log` | Append-only audit of every handled valid delivery (`inserted` / `duplicate`) |
 | `ops` | `dead_letters` | Audit of rejected messages with error codes per source offset |
+| `ops` | `dead_letter_replays` | Audit of delivered replays: dead letter id, event/order id, fixed payload, timestamp |
+
+## Dead-letter replay
+
+Rejected messages stay inspectable and replayable — fix a payload, send it back to
+`pos.order-events`, and the consumer validates and sinks it like any new event.
+
+```bash
+# 1. Inspect unreplayed dead letters (payload previews, error codes, replay counters)
+docker compose run --rm --no-deps consumer dlq list --unreplayed --error unknown_venue
+docker compose run --rm --no-deps consumer dlq show 3
+
+# 2. Dry-run a fix: validate without producing anything
+docker compose run --rm --no-deps consumer dlq replay --id 3 --fix venue_id=V01 --dry-run
+
+# 3. Replay for real: validate, produce to pos.order-events and record the replay
+docker compose run --rm --no-deps consumer dlq replay --id 3 --fix venue_id=V01
+
+# Fix a whole error class at once
+docker compose run --rm --no-deps consumer dlq replay --error unknown_venue --fix venue_id=V01
+
+# Malformed JSON can be replaced from a corrected payload file (single dead letter only)
+docker compose run --rm --no-deps consumer dlq replay --id 4 --payload-file fixed.json
+```
+
+Equivalent Make targets: `make dlq-list ARGS="--unreplayed"` and
+`make dlq-replay ARGS="--id 3 --fix venue_id=V01 --dry-run"`. Without Docker, use
+`.venv/bin/fnb-stream dlq ...` with the same arguments.
+
+How replay behaves:
+
+- **Selection:** `--id ID` (repeatable), `--all` or `--error CODE`; exactly one selector is
+  required. `--error` matches dead letters whose `errors` array contains that code.
+- **Fixes:** `--fix PATH=VALUE` is repeatable and supports dotted paths and list indexes
+  (`venue_id=V01`, `items[0].quantity=2`, `customer_id=null`). Values are parsed as JSON
+  when possible, otherwise kept as strings. `--payload-file` replaces the payload for a
+  single dead letter (needed for malformed JSON).
+- **Validation gate:** every candidate is re-validated with `validate_event` *after* fixes.
+  Still-invalid records are reported with their error codes, are **not** produced, and make
+  the command exit non-zero; valid records in the same run are still replayed.
+- **Audit & idempotency:** the original DLQ message and `ops.dead_letters` row are never
+  modified or deleted. Each successful delivery is recorded in `ops.dead_letter_replays`;
+  dead letters with an existing replay are skipped unless `--include-replayed` is passed.
+  Replayed messages carry `x-replay-dead-letter-id`, `x-replay-source-topic`,
+  `x-replay-source-partition` and `x-replay-source-offset` headers, and reuse the original
+  key (falling back to `order_id`). Replays into the idempotent sink are safe to repeat.
+- **`--dry-run`:** prints the per-record plan (`would_replay` / `invalid` / skipped) without
+  producing anything or writing to the replay ledger.
 
 ## Testing
 
 ```bash
-make test                 # 29 fast unit tests (no Kafka/Postgres needed)
-make test-integration     # starts kafka+postgres, runs the full integration test
+make test                 # 47 fast unit tests (no Kafka/Postgres needed)
+make test-integration     # starts kafka+postgres, runs the integration tests
 make lint                 # Ruff
 ```
 
@@ -204,12 +256,17 @@ make lint                 # Ruff
   JSON), 7 generator tests (determinism, ID offsets via `start_index`, injected mutations,
   duplicates), 2 producer tests (dry-run summary, delivery failure), 8 consumer tests
   (insert/duplicate, DLQ headers + audit, DLQ failure, committed offsets, no commit on
-  processing failure, idle timeout, empty message).
-- **Integration test (`tests/test_integration.py`):** starts from a clean sink, produces a
-  mixed batch to a real Kafka topic, consumes it with `max_messages`, verifies PostgreSQL
-  rows/revenue reconciliation, validates DLQ headers, then replays **all** messages with a
-  new consumer group and asserts **0 new orders** and no duplicated line items. It resets
-  the `core`/`ops` tables, so use it on a test/local database.
+  processing failure, idle timeout, empty message), and 18 replay tests (fix path parsing,
+  JSON value coercion, validation before/after fixes, payload-file overrides, key fallback,
+  dry-run, skip/include already-replayed, delivery failure handling, DLQ CLI parsing).
+- **Integration tests (`tests/test_integration.py`):** start from a clean sink, produce a
+  mixed batch to a real Kafka topic, consume it with `max_messages`, verify PostgreSQL
+  rows/revenue reconciliation, validate DLQ headers, then replay **all** messages with a
+  new consumer group and assert **0 new orders** and no duplicated line items. A second test
+  produces only invalid events, inspects `ops.dead_letters`, fixes and replays one record
+  (dry-run first), checks the replay ledger + skip behaviour, and verifies that the same
+  consumer group picks up the replayed message and inserts exactly one order. The fixture
+  resets the `core`/`ops` tables, so use it on a test/local database.
 
 CI (GitHub Actions) runs Ruff, the unit suite, starts Kafka + PostgreSQL via Compose, runs
 the integration test, and builds the application image on every push and pull request.
@@ -226,9 +283,10 @@ the integration test, and builds the application image on every push and pull re
 │   ├── producer.py        # idempotent Kafka producer wrapper + delivery tracking
 │   ├── kafka_admin.py     # idempotent topic creation / cleanup helpers
 │   ├── schema.py          # PostgreSQL DDL (core + ops schemas)
-│   ├── sink.py            # PostgresSink: idempotent upserts, DLQ audit, summary
+│   ├── sink.py            # PostgresSink: idempotent upserts, DLQ audit, replay ledger, summary
 │   ├── consumer.py        # validate -> DLQ/sink -> manual offset commit loop
-│   └── cli.py             # `fnb-stream` init / produce / consume / summary
+│   ├── replay.py          # dead-letter fixes, replay validation and re-produce
+│   └── cli.py             # `fnb-stream` init / produce / consume / summary / dlq
 ├── tests/                 # unit tests + integration test
 ├── docs/architecture.md   # event flow, schemas, validation, failure matrix
 ├── Dockerfile             # non-root python:3.12-slim image
@@ -254,10 +312,12 @@ the integration test, and builds the application image on every push and pull re
   (`kafka:29092` inside Compose, `localhost:9092` for host CLI/tests), no auto topic creation.
 - **Deterministic demo:** seeded producer makes demos and tests reproducible; re-running the
   same seed is a built-in duplicate-delivery test.
+- **Safe, auditable replay:** dead letters are never mutated or deleted; fixes are explicit,
+  the consumer's validator gates every replay, replayed messages carry `x-replay-*` lineage
+  headers, and the replay ledger makes already-replayed records skippable by default.
 
 ## Next steps
 
-- Add a replay CLI for dead letters (inspect, fix and re-produce to the main topic).
 - Add Prometheus metrics / health endpoint and a retry topic with backoff for transient
   downstream failures.
 - Add Schema Registry + Avro/Protobuf contract enforcement.
